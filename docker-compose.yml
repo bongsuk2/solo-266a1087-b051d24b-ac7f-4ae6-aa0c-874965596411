@@ -1,0 +1,24 @@
+services:
+  rendezvous:
+    build: .
+    image: rendezvous-service:latest
+    container_name: rendezvous
+    environment:
+      # 凑齐多少个进程才开一轮
+      RENDEZVOUS_WORLD_SIZE: "2"
+      # 租约有效期（秒）：进程必须在此周期内续租
+      RENDEZVOUS_LEASE_TTL: "30"
+      # 后台扫描过期租约的间隔（秒）
+      RENDEZVOUS_REAP_INTERVAL: "2"
+      # 等组长轮询默认/最大等待秒数
+      RENDEZVOUS_DEFAULT_WAIT: "30"
+      RENDEZVOUS_MAX_WAIT: "300"
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status==200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
