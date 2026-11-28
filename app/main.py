@@ -17,7 +17,7 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from .config import Settings, load_settings
 from .models import CheckinRequest, LeaveRequest, RenewRequest, WaitRequest
@@ -64,7 +64,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/renew")
     async def renew(body: RenewRequest):
-        return await store.renew(body.lease_id)
+        result = await store.renew(body.lease_id)
+        # 完整名单已由同轮唯一的一次生成预先编码，直接回写，避免逐个组员重复序列化
+        return Response(content=result.body, media_type="application/json")
 
     @app.post("/leave")
     async def leave(body: LeaveRequest):

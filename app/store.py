@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
+import json
 import logging
 import time
 import uuid
@@ -68,6 +70,13 @@ class WaitTimeout(RendezvousError):
     code = "wait_timeout"
 
 
+class GroupPreparationFailed(RendezvousError):
+    """续租答复所需的组名单生成失败；本次续租不生效，客户端可直接重试。"""
+
+    status_code = 503
+    code = "group_prepare_failed"
+
+
 # --------------------------------------------------------------------------- #
 # 内部数据结构
 # --------------------------------------------------------------------------- #
@@ -85,10 +94,111 @@ class Instance:
 
 
 @dataclass
+class _PreparedGroup:
+    """一轮只生成一份的组答复：已构造的名单 + 已编码的 JSON 字节。
+
+    ``payload`` 供等组 / 报到 / 退出等接口复用；``encoded`` 专供续租答复
+    直接拼装 JSON 正文，避免每个组员续租时重复序列化整份名单。
+    """
+
+    round_id: int
+    payload: dict
+    encoded: bytes
+
+
+def _build_group_payload(round_id: int, entries: list[tuple[str, str]]) -> dict:
+    """构造一份组名单（纯函数，便于放到线程执行）。"""
+    return {
+        "round_id": round_id,
+        "rank_by_instance": {
+            instance_id: rank for rank, (instance_id, _) in enumerate(entries)
+        },
+        "members": [
+            {"instance_id": instance_id, "address": address, "rank": rank}
+            for rank, (instance_id, address) in enumerate(entries)
+        ],
+        "world_size": len(entries),
+    }
+
+
+def _encode_json(value: dict) -> bytes:
+    return json.dumps(
+        value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def _prepare_group_sync(round_id: int, entries: list[tuple[str, str]]) -> "_PreparedGroup":
+    payload = _build_group_payload(round_id, entries)
+    return _PreparedGroup(
+        round_id=round_id,
+        payload=payload,
+        encoded=_encode_json(payload),
+    )
+
+
+async def _prepare_group(
+    round_id: int, entries: list[tuple[str, str]]
+) -> "_PreparedGroup":
+    """构造并编码一份组名单。
+
+    放到线程池执行，避免大名单的构造/编码长时间占用事件循环；整轮只会
+    调用一次，同一轮内所有续租共享这一结果。测试可替换本函数以注入慢速
+    或失败的名单生成。
+    """
+    return await asyncio.to_thread(_prepare_group_sync, round_id, entries)
+
+
+async def _prepare_group_shared(
+    round_id: int, entries: list[tuple[str, str]]
+) -> "_PreparedGroup":
+    """兼容同步/异步的名单生成实现。
+
+    默认 ``_prepare_group`` 是协程；若测试把它替换成同步函数（便于注入
+    慢速或失败），这里也能正确等待其返回值。
+    """
+    result = _prepare_group(round_id, entries)
+    if inspect.isawaitable(result):
+        return await result
+    return result
+
+
+def _consume_task_result(task: "asyncio.Task") -> None:
+    """取走共享名单生成任务的异常，避免无人等待时出现 “never retrieved” 告警。"""
+    if not task.cancelled():
+        task.exception()
+
+
+class RenewResult(dict):
+    """续租响应：既可当普通字典访问（字段与原 JSON 完全一致），
+    也可直接作为 HTTP 正文写回。
+
+    ``body`` 里的完整名单直接取自本轮那份预编码字节，避免每个组员续租时
+    重新序列化整份名单；其余租约字段仍按请求各自计算。
+    """
+
+    __slots__ = ("body",)
+
+    def __init__(self, payload: dict, body: bytes) -> None:
+        super().__init__(payload)
+        self.body = body
+
+
+def _encode_with_group(base: dict, group_encoded: bytes) -> bytes:
+    """把已编码的组名单拼接到小体量的租约字段后面，不重复序列化名单。"""
+    head = _encode_json(base)
+    # base 至少含 event/lease 等字段，去掉收尾的右花括号后插入 group 字段
+    return head[:-1] + b',"group":' + group_encoded + b"}"
+
+
+@dataclass
 class Round:
     round_id: int
     members: list[Instance]
     created_at: float
+    #: 本轮唯一的一份组答复缓存（懒生成，轮次失效后随 Round 一起丢弃）
+    prepared: Optional[_PreparedGroup] = field(default=None, repr=False, compare=False)
+    #: 正在进行的组名单生成任务，同一轮内的并发续租共享同一次生成
+    prepare_task: Optional[asyncio.Task] = field(default=None, repr=False, compare=False)
 
     def payload(self) -> dict:
         members = [
@@ -105,6 +215,10 @@ class Round:
             "members": members,
             "world_size": len(self.members),
         }
+
+    def member_entries(self) -> list[tuple[str, str]]:
+        """成员身份快照，供线程内构造名单时使用，避免并发读到半更新状态。"""
+        return [(m.instance_id, m.address) for m in self.members]
 
 
 @dataclass
@@ -343,20 +457,106 @@ class RendezvousStore:
                 "group": formed.payload() if formed is not None and inst in formed.members else None,
             }
 
-    async def renew(self, lease_id: str) -> dict:
-        """续租。迟到的续租（租约已过期）返回 410，不能恢复旧租约。"""
+    async def renew(self, lease_id: str) -> RenewResult:
+        """续租。
+
+        组员续租需要返回完整名单。名单的构造与编码按“每轮一份”缓存：
+        同一轮的并发续租共享同一次生成，后续续租直接复用已编码字节，
+        避免每个组员各自构造/编码一遍整份名单。
+
+        * 名单生成期间（可能较慢）不持有状态锁，候补报到、其它续租、
+          过期租约回收都不会被阻塞；
+        * 答复按“当前状态”处理：名单已失效、或生成期间轮次失效，均按
+          最新状态回落（失效轮次不得作为有效组返回）；
+        * 名单生成失败返回可重试的 503，且本次请求不延长租约。
+        """
+        # 阶段一：校验租约，确定所属轮次，命中缓存或启动/接入本轮唯一
+        # 的名单生成任务；随后释放锁等待生成结果。
         async with self._lock:
             inst = await self._resolve_lease(lease_id)
-            inst.expires_at = self._time() + self.settings.lease_ttl
-            payload = self._lease_payload(inst)
-            if inst.state == "pending_exit":
-                payload["event"] = "reset"
-                payload["message"] = "旧轮次已失效，请退出旧组后调用 leave 再重新申请"
-            else:
-                payload["event"] = "renewed"
-            if self.active_round is not None and inst.member_of == self.active_round.round_id:
-                payload["group"] = self.active_round.payload()
-            return payload
+            round_ = self._active_round_of_member_locked(inst)
+            prepared: Optional[_PreparedGroup] = None
+            task: Optional[asyncio.Task] = None
+            if round_ is not None:
+                prepared = round_.prepared
+                if prepared is None:
+                    task = self._shared_prepare_task_locked(round_)
+
+        if task is not None:
+            try:
+                prepared = await asyncio.shield(task)
+            except Exception:
+                logger.exception("轮次 %d 组名单生成失败", round_.round_id)
+                async with self._lock:
+                    if round_.prepare_task is task:
+                        round_.prepare_task = None
+                    # 生成失败：若期间租约已到期则按当前状态返回 410（租约
+                    # 不可恢复）；否则返回可重试的 503，且本次不延长租约。
+                    await self._resolve_lease(lease_id)
+                raise GroupPreparationFailed(
+                    "生成组名单失败，请稍后重试本次续租"
+                ) from None
+
+        # 阶段二：按当前状态生成答复（可能已过期或轮次已失效）。
+        async with self._lock:
+            inst = await self._resolve_lease(lease_id)
+            group: Optional[_PreparedGroup] = None
+            current = self._active_round_of_member_locked(inst)
+            if current is not None:
+                if current.round_id == round_.round_id:
+                    group = current.prepared or prepared
+                else:
+                    # 准备期间该实例已进入另一有效轮次（极罕见）：只复用新轮
+                    # 已有缓存；尚未生成则本次不带 group，绝不回退到旧轮名单。
+                    group = current.prepared
+            return self._renew_response_locked(inst, group)
+
+    def _active_round_of_member_locked(self, inst: Instance) -> Optional[Round]:
+        """返回该实例当前所属的有效轮次；不属于任何有效轮则返回 None。"""
+        round_ = self.active_round
+        if round_ is None or inst.member_of != round_.round_id:
+            return None
+        return round_
+
+    def _shared_prepare_task_locked(self, round_: Round) -> asyncio.Task:
+        """登记/复用本轮唯一的名单生成任务（调用方须持有 ``_lock``）。
+
+        任务完成后把结果写回 ``round_.prepared``，同一轮的所有续租请求
+        都等待并复用这一份结果，因此构造与编码各只发生一次。
+        """
+        task = round_.prepare_task
+        if task is not None and not task.done():
+            return task
+
+        entries = round_.member_entries()
+
+        async def _run() -> _PreparedGroup:
+            prepared = await _prepare_group_shared(round_.round_id, entries)
+            round_.prepared = prepared
+            return prepared
+
+        task = asyncio.create_task(_run())
+        task.add_done_callback(_consume_task_result)
+        round_.prepare_task = task
+        return task
+
+    def _renew_response_locked(
+        self, inst: Instance, group: Optional[_PreparedGroup]
+    ) -> RenewResult:
+        """按当前实例状态组装续租答复，并延长租约（调用方须持有锁）。"""
+        inst.expires_at = self._time() + self.settings.lease_ttl
+        base = self._lease_payload(inst)
+        if inst.state == "pending_exit":
+            base["event"] = "reset"
+            base["message"] = "旧轮次已失效，请退出旧组后调用 leave 再重新申请"
+        else:
+            base["event"] = "renewed"
+
+        if group is None:
+            return RenewResult(base, _encode_json(base))
+
+        payload = {**base, "group": group.payload}
+        return RenewResult(payload, _encode_with_group(base, group.encoded))
 
     async def leave(self, lease_id: str) -> dict:
         """退出旧组。只有 pending_exit 的组员需要/允许调用。"""
